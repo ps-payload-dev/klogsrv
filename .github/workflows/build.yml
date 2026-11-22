@@ -52,6 +52,7 @@ jobs:
           name: klogsrv-ps4
           path: |
             build/ps4/klogsrv-ps4.elf
+            build/ps4/klogsrv-ps4.bin
           if-no-files-found: error
 
       - name: Upload PS5 build
