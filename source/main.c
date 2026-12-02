@@ -14,6 +14,7 @@ You should have received a copy of the GNU General Public License
 along with this program; see the file COPYING. If not, see
 <http://www.gnu.org/licenses/>.  */
 
+#include <time.h>
 #include <sys/types.h>
 
 #include <arpa/inet.h>
@@ -82,6 +83,9 @@ notify(const char *fmt, ...) {
 }
 
 
+/* Fan the contents of the file (/dev/klog) out to all accepted clients with
+ * select(). Returns once every client has disconnected (a failed write drops
+ * that client) or on error. */
 static int
 serve_file_while_connected(const char *path, int server_fd) {
   struct timeval timeout;
@@ -107,7 +111,7 @@ serve_file_while_connected(const char *path, int server_fd) {
   FD_SET(file_fd, &input_set);
 
   timeout.tv_sec = 0;
-  timeout.tv_usec = 1000*10; //10ms
+  timeout.tv_usec = 1000*10;
   nb_connections = 0;
 
   do {
@@ -121,7 +125,6 @@ serve_file_while_connected(const char *path, int server_fd) {
       return -1;
     }
 
-    // new connection
     if(FD_ISSET(server_fd, &temp_set)) {
       if((client_fd=accept(server_fd, NULL, NULL)) < 0) {
 	LOG_PERROR("accept");
@@ -132,7 +135,6 @@ serve_file_while_connected(const char *path, int server_fd) {
       nb_connections++;
     }
 
-    // new data from file
     if(FD_ISSET(file_fd, &temp_set)) {
       if((len=read(file_fd, buf, sizeof(buf))) < 1) {
 	LOG_PERROR("read");
@@ -163,6 +165,28 @@ serve_file_while_connected(const char *path, int server_fd) {
   return err;
 }
 
+/* Detect a resume from rest mode: CLOCK_MONOTONIC stops while suspended but
+ * wall time does not, so a jump in (wall - monotonic) of over 5s means the
+ * system slept and the listening socket must be reopened. */
+static int
+resumed_from_suspend(void) {
+  static time_t last_offset;
+  static int known;
+  struct timespec mono;
+  time_t offset;
+  int resumed;
+
+  if(clock_gettime(CLOCK_MONOTONIC, &mono)) {
+    return 0;
+  }
+  offset = time(0) - mono.tv_sec;
+  resumed = known && offset - last_offset > 5;
+  last_offset = offset;
+  known = 1;
+
+  return resumed;
+}
+
 static int
 serve_file(const char *path, uint16_t port, int notify_user) {
   char ip[INET_ADDRSTRLEN];
@@ -177,7 +201,6 @@ serve_file(const char *path, uint16_t port, int notify_user) {
     return -1;
   }
 
-  // Enumerate all AF_INET IPs
   for(struct ifaddrs *ifa=ifaddr; ifa!=NULL; ifa=ifa->ifa_next) {
     if(ifa->ifa_addr == NULL) {
       continue;
@@ -187,7 +210,6 @@ serve_file(const char *path, uint16_t port, int notify_user) {
       continue;
     }
 
-    // skip localhost
     if(!strncmp("lo", ifa->ifa_name, 2)) {
       continue;
     }
@@ -195,7 +217,6 @@ serve_file(const char *path, uint16_t port, int notify_user) {
     struct sockaddr_in *in = (struct sockaddr_in*)ifa->ifa_addr;
     inet_ntop(AF_INET, &(in->sin_addr), ip, sizeof(ip));
 
-    // skip interfaces without an ip
     if(!strncmp("0.", ip, 2)) {
       continue;
     }
@@ -241,16 +262,22 @@ serve_file(const char *path, uint16_t port, int notify_user) {
   }
 
   while(1) {
-    // wait for a connection
+    struct timeval wait = { 1, 0 };
+
     FD_ZERO(&set);
     FD_SET(sockfd, &set);
-    if(select(sockfd+1, &set, NULL, NULL, NULL) < 0) {
+    if(select(sockfd+1, &set, NULL, NULL, &wait) < 0) {
       LOG_PERROR("select");
       close(sockfd);
       return -1;
     }
 
-    // someone wants to connect
+    if(resumed_from_suspend()) {
+      LOG_PUTS("the system resumed, opening a new listener");
+      close(sockfd);
+      return -1;
+    }
+
     if(FD_ISSET(sockfd, &set)) {
       if(serve_file_while_connected(path, sockfd) < 0) {
 	close(sockfd);
@@ -263,9 +290,9 @@ serve_file(const char *path, uint16_t port, int notify_user) {
 }
 
 
-/**
- * Fint the pid of a process with the given name.
- **/
+/* Scan the kern.proc.all sysctl (mib 1.14.8) for a thread name, skipping
+ * ourselves. Reads kinfo_proc by raw offset (pid at 72, tdname at 447)
+ * since the layout is not exposed by the SDK headers; last match wins. */
 static pid_t
 find_pid(const char* name) {
   int mib[4] = {1, 14, 8, 0};
