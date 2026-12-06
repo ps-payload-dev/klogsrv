@@ -189,7 +189,9 @@ resumed_from_suspend(void) {
 
 static int
 serve_file(const char *path, uint16_t port, int notify_user) {
-  char ip[INET_ADDRSTRLEN];
+  static int announced = 0;
+  char ifname[64] = "";
+  char ip[INET_ADDRSTRLEN] = "";
   struct ifaddrs *ifaddr;
   struct sockaddr_in sin;
   int ifaddr_wait = 1;
@@ -215,17 +217,19 @@ serve_file(const char *path, uint16_t port, int notify_user) {
     }
 
     struct sockaddr_in *in = (struct sockaddr_in*)ifa->ifa_addr;
-    inet_ntop(AF_INET, &(in->sin_addr), ip, sizeof(ip));
+    char tmp[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &(in->sin_addr), tmp, sizeof(tmp));
 
-    if(!strncmp("0.", ip, 2)) {
+    if(!strncmp("0.", tmp, 2) || !strncmp("169.254.", tmp, 8)) {
       continue;
     }
-    if(notify_user) {
-      notify("Serving /dev/klog on %s:%d (%s)", ip, port, ifa->ifa_name);
-    }
+
+    /* use the primary address of the console, ignore any others */
+    strncpy(ip, tmp, sizeof(ip)-1);
+    strncpy(ifname, ifa->ifa_name, sizeof(ifname)-1);
     ifaddr_wait = 0;
+    break;
   }
-  notify_user = 0;
 
   freeifaddrs(ifaddr);
 
@@ -260,6 +264,11 @@ serve_file(const char *path, uint16_t port, int notify_user) {
     close(sockfd);
     return -1;
   }
+
+  if(notify_user && !announced) {
+    notify("Serving /dev/klog on %s:%d (%s)", ip, port, ifname);
+  }
+  announced = 1;
 
   while(1) {
     struct timeval wait = { 1, 0 };
@@ -385,7 +394,6 @@ main(int argc, char* argv[]) {
 
   while(1) {
     serve_file("/dev/klog", port, notify_user);
-    notify_user = 0;
     sleep(3);
   }
 
